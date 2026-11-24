@@ -1152,7 +1152,16 @@ APP_SUPPORT_DIR = os.path.join(os.path.expanduser("~"), "Library", "Application 
 SETTINGS_PATH = os.path.join(APP_SUPPORT_DIR, "settings.json")
 # メモ・手で直した状態の保存先の名前（1つ目のフォルダがあるドライブの一番上に置く）
 LIVE_NOTES_FILENAME = "ライブ音源の管理データ.json"
-LIVE_ARTIST_PATTERN = re.compile(r"live rec|live audio", re.I)
+# ライブ音源のアーティスト：「〇〇 (REC)」（公演の録音）・「〇〇 (PRO)」（公式の映像などから取った音源）・「MASTER」（自分で録音したもの）
+# 以前の名前（live rec・live audio・Live Recording）もそのまま読み込めるようにしておく
+LIVE_ARTIST_PATTERN = re.compile(r"live rec|live audio|\((?:REC|PRO)\)\s*$|^MASTER(?:\s|$)")
+LIVE_ARTIST_PATTERN_OLD = re.compile(r"live rec|live audio", re.I)
+# 公式の映像などから取った音源の種類（IEM・LINE・RH・AUD の区分が無い）
+OFFICIAL_KINDS = ("pro", "live audio", "full live audio")
+
+def is_live_artist(folder_name):
+    name = unicodedata.normalize("NFC", folder_name)
+    return bool(LIVE_ARTIST_PATTERN.search(name) or LIVE_ARTIST_PATTERN_OLD.search(name))
 AUDIO_EXTENSIONS = {".m4a", ".mp3", ".wav", ".aif", ".aiff", ".flac", ".aac"}
 LIVE_STATUSES = ["未分割", "分割済み", "対象外"]
 # 状態ごとの色（背景色, 文字色）
@@ -1220,9 +1229,17 @@ def load_live_roots():
     return load_settings().get("live_roots") or []
 
 def artist_kind(folder_name):
-    """「B'z (unofficial live audio)」→「unofficial live audio」のように、括弧の中の種類"""
+    """「B'z (REC)」→「rec」のように、括弧の中の種類（比べやすいよう小文字にする）"""
     m = re.search(r"\(([^)]*)\)\s*$", unicodedata.normalize("NFC", folder_name))
     return m.group(1).strip().lower() if m else "（なし）"
+
+def artist_kind_label(folder_name):
+    """種類の絞り込みに出す名前（「B'z (REC)」→「REC」。括弧が無い「MASTER」などはその名前）"""
+    name = unicodedata.normalize("NFC", folder_name).strip()
+    m = re.search(r"\(([^)]*)\)\s*$", name)
+    if m and not re.match(r"MASTER(\s|$)", name):
+        return m.group(1).strip()
+    return name if re.match(r"MASTER(\s|$)|Live Rec", name) else "（なし）"
 
 def without_parentheses(s):
     """「君がいた夏 (25th Anniversary Day - 2017.05.10)」のような、曲名に付いたかっこの部分を除く
@@ -1270,10 +1287,10 @@ def merge_undated_tracks(shows):
 
 def entry_kinds(entry):
     """種類の絞り込みに使う種類（live 以外のアルバムは、まとめて「live 以外」）"""
-    return {"（live 以外）"} if entry.get("plain") else {artist_kind(a) for a in entry["artists"]}
+    return {"（live 以外）"} if entry.get("plain") else {artist_kind_label(a) for a in entry["artists"]}
 
 def scan_live_albums(roots, plain_only=False):
-    """指定したフォルダの (live rec)・(live audio) のアルバムを読み込み、公演ごとにまとめる
+    """指定したフォルダの (REC)・(PRO)・MASTER（以前の名前の live rec・live audio も）のアルバムを読み込み、公演ごとにまとめる
     （1つのアルバムに何公演分も入っていることがあるため、ファイル名の日付で公演を分ける）
     plain_only のときは、live 以外のアーティストのアルバムだけを、アルバムごとに1行で読み込む"""
     shows = {}
@@ -1284,7 +1301,7 @@ def scan_live_albums(roots, plain_only=False):
         location = location_label(base)
         for artist in sorted(os.listdir(base)):
             artist_dir = os.path.join(base, artist)
-            is_live = bool(LIVE_ARTIST_PATTERN.search(artist))
+            is_live = is_live_artist(artist)
             if is_live == plain_only or artist.startswith(".") or not os.path.isdir(artist_dir):
                 continue
             for album in sorted(os.listdir(artist_dir)):
@@ -1309,10 +1326,10 @@ def scan_live_albums(roots, plain_only=False):
                         entry["tracks"] += 1
                         entry["track_paths"].append(os.path.join(album_dir, n))
                     continue
-                # live audio（公式の映像作品などの音源）と live rec（公演の録音）は、アルバム名が同じでも別物なので分ける
-                album_key = normalize_name(album) + ("|audio" if artist_kind(artist) in ("live audio", "full live audio") else "")
+                # PRO（公式の映像作品などの音源）と REC（公演の録音）は、アルバム名が同じでも別物なので分ける
+                album_key = normalize_name(album) + ("|audio" if artist_kind(artist) in OFFICIAL_KINDS else "")
                 album_file_counts[album_key] += len(files)
-                # 「Live Rec」「Live Recording」のように括弧の無いフォルダは、1ファイルが1つの録音
+                # 「MASTER」「Live Rec」「Live Recording」のように括弧の無いフォルダは、1ファイルが1つの録音
                 recording_folder = artist_kind(artist) == "（なし）"
                 for n in files:
                     # 公演日：ファイル名の日付（曲名のかっこの中の日付は除く）、無ければアルバム名の日付
@@ -1373,8 +1390,8 @@ def scan_live_albums(roots, plain_only=False):
         entry["added_date"] = to_date(min(times)) if times else ""
         # 音源：アルバム名（何公演も入ったアルバムでは、その公演のファイル名）に IEM・LINE が入っていればそれ、それ以外は AUD
         label = entry["album"] if shows_per_album[entry["album_key"]] == 1 else " ".join([entry["album"]] + entry["names"])
-        # live audio（公式の映像作品などから取った音源）には IEM・LINE・RH・AUD の区分が無い
-        if all(artist_kind(a) in ("live audio", "full live audio") for a in entry["artists"]):
+        # PRO（公式の映像作品などから取った音源）には IEM・LINE・RH・AUD の区分が無い
+        if all(artist_kind(a) in OFFICIAL_KINDS for a in entry["artists"]):
             entry["source_type"] = ""
         elif re.search(r"IEM", label, re.I):
             entry["source_type"] = "IEM"
@@ -2077,7 +2094,7 @@ def open_live_manager():
         dialog = tk.Toplevel(win)
         dialog.title("フォルダ設定")
         dialog.transient(win)
-        tk.Label(dialog, text="読み込むフォルダ（この中の (live rec)・(live audio) のアーティストを読み込みます）").pack(padx=15, pady=(15, 5), anchor="w")
+        tk.Label(dialog, text="読み込むフォルダ（この中の (REC)・(PRO)・MASTER のアーティストを読み込みます）").pack(padx=15, pady=(15, 5), anchor="w")
         listbox = tk.Listbox(dialog, width=70, height=6)
         for p in state["roots"]:
             listbox.insert("end", p)
