@@ -47,13 +47,16 @@ def clean_title(title):
     return re.sub(r"^\d+\.\s*", "", title)
 
 def parse_time_to_ms(time_str):
-    if not re.match(r'^\d{1,2}:\d{2}(:\d{2})?$', time_str):
+    # 「2:05:10.5」のように、秒に小数（1/1000秒まで）が付いていても読む
+    m = re.match(r'^(\d{1,2}:\d{2}(?::\d{2})?)(?:\.(\d{1,3}))?$', time_str)
+    if not m:
         raise ValueError(f"時刻が読めません: {time_str}")
-    parts = list(map(int, time_str.split(":")))
+    parts = list(map(int, m.group(1).split(":")))
+    fraction_ms = int(m.group(2).ljust(3, "0")) if m.group(2) else 0
     if len(parts) == 3:
-        return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000
+        return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000 + fraction_ms
     elif len(parts) == 2:
-        return (parts[0] * 60 + parts[1]) * 1000
+        return (parts[0] * 60 + parts[1]) * 1000 + fraction_ms
     return 0
 
 def format_ms(ms):
@@ -79,10 +82,24 @@ MAX_SAME_WARNINGS = 3
 
 END_LINE_HINT = (
     "テキストからJSONを作った場合は、次を確認してください:\n"
-    "・最後の行に「END 3:03:10」のような終了行があるか\n"
+    "・最後の行の「END 3:03:10」のような終了行の時刻が、最後の曲より後か（END行が無ければ、ファイルの最後までになります）\n"
     "・途中に「END」だけの行が混ざっていないか（END行は最後の行だけが終了として使われます）\n"
     "・時刻が上から順番に増えているか"
 )
+
+def fill_open_end(chapters, media_path):
+    """END行が無いテキストから作ったJSONは最後の曲の終わりが空なので、ファイルの最後までにする"""
+    if not chapters or chapters[-1].get("end_time") is not None:
+        return
+    r = subprocess.run([get_ffprobe_path(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", media_path],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    try:
+        end_ms = int(float(r.stdout.strip()) * 1000)  # 切り捨てて、ファイルの長さを超えないようにする
+    except ValueError:
+        return  # 長さが読めなければ空のまま（このあとの確認でエラーとして知らせる）
+    chapters[-1]["end"] = end_ms
+    chapters[-1]["end_time"] = format_ms(end_ms)
+    log(f"⏱️ END行が無いので、最後の曲はファイルの最後（{format_clock(end_ms / 1000)}）までにします")
 
 def find_invalid_chapters(chapters):
     """終了時刻が開始時刻以前、または時刻が読めないチャプターを返す"""
@@ -97,7 +114,7 @@ def find_invalid_chapters(chapters):
             problems.append(f"・{number}. {title}（開始/終了時刻が読み取れません）")
             continue
         if end <= start:
-            problems.append(f"・{number}. {title}（開始 {format_min_sec(start)} / 終了 {format_min_sec(end)}）")
+            problems.append(f"・{number}. {title}（開始 {format_clock(start)} / 終了 {format_clock(end)}）")
     return problems
 
 # ffmpegのエラーメッセージと、その日本語での説明
@@ -300,27 +317,8 @@ def ask_json_save_path(initial_name):
     return result["path"]
 
 def show_saved_and_offer_split(json_path):
-    """「保存しました」を出し、「続けて分割…」で、そのJSONを使って分割を始められるようにする"""
-    dialog = tk.Toplevel(root)
-    dialog.title("成功")
-    dialog.transient(root)
-    dialog.resizable(False, False)
-    tk.Label(dialog, text=f"保存しました: {os.path.basename(json_path)}").pack(padx=20, pady=(18, 10))
-    buttons = tk.Frame(dialog)
-    buttons.pack(padx=15, pady=(0, 15), fill="x")
-    def split_next():
-        dialog.destroy()
-        root.after(100, lambda: split_audio_fast(json_path=json_path))
-    tk.Button(buttons, text="OK", command=dialog.destroy).pack(side="right")
-    tk.Button(buttons, text="続けて分割…", command=split_next, default="active").pack(side="right", padx=5)
-    dialog.bind("<Return>", lambda e: split_next())
-    dialog.bind("<Escape>", lambda e: dialog.destroy())
-    dialog.update_idletasks()
-    x = root.winfo_rootx() + (root.winfo_width() - dialog.winfo_width()) // 2
-    y = root.winfo_rooty() + (root.winfo_height() - dialog.winfo_height()) // 3
-    dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-    dialog.grab_set()
-    dialog.focus_force()
+    """確認の画面を出さずに、そのJSONで分割するファイルの選択画面を開く（分割しないときはそこでキャンセル）"""
+    root.after(100, lambda: split_audio_fast(json_path=json_path))
 
 def convert_text_to_json():
     input_text = text_input.get("1.0", tk.END).strip()
@@ -364,17 +362,22 @@ def convert_text_to_json():
             label = f"{first + idx + 1}行目「{line.strip()}」"
             def stuck_error(token):
                 # 「16. 花になれ1:00:56」のように、曲名と時刻の間にスペースが無い（最後の部分が時刻として読めないときだけ調べる）
-                m = re.search(r"((?:\d{1,2}:)?\d{1,2}:\d{2})$", token)
+                m = re.search(r"((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?)$", token)
                 if m and m.start() > 0:
                     return ValueError(f"{label}\n曲名と時刻の間にスペースがありません")
                 return None
-            if len(parts) != 2:
-                raise stuck_error(line.strip()) or ValueError(f"{label}\n時刻がありません")
-            title, time_str = parts
             try:
+                if len(parts) != 2:
+                    raise ValueError
+                title, time_str = parts
                 start_ms = parse_time_to_ms(time_str)
             except ValueError:
-                raise stuck_error(time_str) or ValueError(f"{label}\n時刻がありません")
+                stuck = stuck_error(parts[-1])
+                # 1曲目（「1. OPENING」など）に時刻が書いていないときは、ファイルの最初（0:00）から始める
+                if idx == 0 and not stuck:
+                    title, start_ms = line.strip(), 0
+                else:
+                    raise stuck or ValueError(f"{label}\n時刻がありません")
             parsed.append((idx, title.strip(), start_ms))
     except ValueError as ve:
         messagebox.showerror("エラー", str(ve))
@@ -382,14 +385,15 @@ def convert_text_to_json():
 
     chapters = []
     for i, (cid, title, start_ms) in enumerate(parsed):
-        end_ms = parsed[i + 1][2] if i + 1 < len(parsed) else final_end or start_ms
+        # 最後にEND行が無いときは、最後の曲の終わりを空にしておき、分割するときにファイルの最後までにする
+        end_ms = parsed[i + 1][2] if i + 1 < len(parsed) else final_end
         chapters.append({
             "id": cid,
             "time_base": "1/1000",
             "start": start_ms,
             "start_time": format_ms(start_ms),
             "end": end_ms,
-            "end_time": format_ms(end_ms),
+            "end_time": format_ms(end_ms) if end_ms is not None else None,
             "tags": {"title": clean_title(title)}
         })
 
@@ -397,16 +401,14 @@ def convert_text_to_json():
     problems = []
     for i, (cid, title, start_ms) in enumerate(parsed):
         end_ms = chapters[i]["end"]
-        if end_ms > start_ms:
+        if end_ms is None or end_ms > start_ms:
             continue
-        label = f"・{clean_title(title)}（開始 {format_min_sec(start_ms / 1000)}）"
+        label = f"・{clean_title(title)}（開始 {format_clock(start_ms / 1000)}）"
         relation = "と同じ" if end_ms == start_ms else "より前"
         if clean_title(title).upper() == "END":
             problems.append(f"{label}\n  END行は最後の行だけにしてください")
         elif i + 1 < len(parsed):
             problems.append(f"{label}\n  次の曲の時刻が、これ{relation}です")
-        elif final_end is None:
-            problems.append(f"{label}\n  最後にEND行がありません")
         else:
             problems.append(f"{label}\n  END行の時刻が、これ{relation}です")
     if problems:
@@ -501,6 +503,8 @@ def extract_chapters_from_video():
 
 # チャプターを書き込める動画（QuickTime方式のチャプターが入る形式）
 CHAPTER_VIDEO_EXTENSIONS = (".mp4", ".m4v", ".mov")
+# 分割のあとで元のファイルにチャプターを書き込める音声の形式（m4a は動画と同じ QuickTime 方式、mp3 は ID3 タグの CHAP 方式）
+CHAPTER_AUDIO_EXTENSIONS = (".m4a", ".mp3")
 
 def ffmetadata_escape(text):
     """ffmpegのチャプター情報ファイルで特別な意味を持つ文字を、そのまま書けるようにする"""
@@ -517,8 +521,20 @@ def chapters_to_ffmetadata(chapters):
     return "\n".join(lines) + "\n"
 
 def write_chapters_to_video(video_path, chapters):
-    """元の動画にチャプターを書き込む（作業用スレッドから呼ぶ）。(うまくいったか, 結果の説明) を返す
-    一時ファイルに書き出して、長さ・チャプターの数・開始時刻を確認してから元の動画と入れ替える。合わなければ元の動画は変えない"""
+    """元の動画（または m4a・mp3 の音声）にチャプターを書き込む（作業用スレッドから呼ぶ）。(うまくいったか, 結果の説明) を返す
+    一時ファイルに書き出して、長さ・チャプターの数・開始時刻を確認してから元のファイルと入れ替える。合わなければ元のファイルは変えない"""
+    is_mp3 = video_path.lower().endswith(".mp3")
+    noun = "動画" if video_path.lower().endswith(CHAPTER_VIDEO_EXTENSIONS) else "ファイル"
+    if is_mp3:
+        # mp3 は ID3 タグにチャプターを書く。Apple のアプリが読みやすい ID3v2.3 にする
+        format_args = ["-id3v2_version", "3"]
+    else:
+        format_args = [
+            "-movflags", "+disable_chpl",  # 既存の動画と同じく、QuickTime方式のチャプターだけにする
+            # チャプタートラックの時間の単位を1/1000秒にする（ffmpeg 9 は映像・音声・アートワークから大きな単位を自動で決めるため、
+            # 長いチャプターの長さがあふれて、チャプターがいくつか消えてしまう）
+            "-movie_timescale", "1000",
+        ]
     # QuickTime方式のチャプターは必ず0秒から始まるので、最初のチャプターが途中から始まるJSONは、
     # 0秒から最初のチャプターまでを「Chapter 1」として先頭に足す（最初のチャプターの開始時刻は変えない）
     if chapters and float(chapters[0]["start_time"]) > 0:
@@ -535,19 +551,16 @@ def write_chapters_to_video(video_path, chapters):
             f.write(chapters_to_ffmetadata(chapters))
 
         call_on_main(current_label.config, text=f"チャプターを書き込み中: {name}")
-        log(f"🎞️ 動画にチャプターを書き込み中: {video_path}")
+        log(f"🎞️ {noun}にチャプターを書き込み中: {video_path}")
         cmd = [
             get_ffmpeg_path(), "-y", "-hide_banner", "-loglevel", "error",
             "-i", video_path,
             "-f", "ffmetadata", "-i", meta_path,
             "-map", "0", "-map", "-0:d",   # 映像・音声・アートワークはそのまま。古いチャプタートラックは外す
             "-c", "copy",
-            "-map_metadata", "0",          # タイトルなどのタグは元の動画のまま
+            "-map_metadata", "0",          # タイトルなどのタグは元のファイルのまま
             "-map_chapters", "1",
-            "-movflags", "+disable_chpl",  # 既存の動画と同じく、QuickTime方式のチャプターだけにする
-            # チャプタートラックの時間の単位を1/1000秒にする（ffmpeg 9 は映像・音声・アートワークから大きな単位を自動で決めるため、
-            # 長いチャプターの長さがあふれて、チャプターがいくつか消えてしまう）
-            "-movie_timescale", "1000",
+            *format_args,
             temp_path
         ]
         started = time.time()
@@ -557,7 +570,7 @@ def write_chapters_to_video(video_path, chapters):
             log(f"❌ ffmpegがエラーコード{result.returncode}で終了しました")
             for l in output[-5:]:
                 log(f"   {l}")
-            return False, f"{name}\nにチャプターを書き込めませんでした。\n\n原因: {explain_ffmpeg_error(output)}\n\n元の動画は変わっていません。"
+            return False, f"{name}\nにチャプターを書き込めませんでした。\n\n原因: {explain_ffmpeg_error(output)}\n\n元の{noun}は変わっていません。"
 
         # 入れ替える前に、長さ・チャプターの数・開始時刻が合っているか確認する
         def probe(path):
@@ -572,14 +585,14 @@ def write_chapters_to_video(video_path, chapters):
             abs(float(c["start_time"]) - s) <= 0.01 for c, s in zip(new_chapters, expected_starts))
         if not starts_match or abs(new_duration - original_duration) > 1:
             log(f"❌ 確認で合いませんでした（長さ {format_clock(original_duration)} → {format_clock(new_duration)}、チャプター {len(new_chapters)}/{len(chapters)}個）")
-            return False, f"{name}\nに書き込んだ結果を確認したところ、長さかチャプターが合いませんでした。\n\n元の動画は変わっていません。"
+            return False, f"{name}\nに書き込んだ結果を確認したところ、長さかチャプターが合いませんでした。\n\n元の{noun}は変わっていません。"
 
         os.replace(temp_path, video_path)
         log(f"✅ {len(chapters)}個のチャプターを書き込みました（{format_elapsed(time.time() - started)}）: {video_path}")
         return True, f"{name}\nに{len(chapters)}個のチャプターを書き込みました。"
     except Exception as e:
         log(f"❌ エラー: {e}")
-        return False, f"{name}\nにチャプターを書き込めませんでした:\n{e}\n\n元の動画は変わっていません。"
+        return False, f"{name}\nにチャプターを書き込めませんでした:\n{e}\n\n元の{noun}は変わっていません。"
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -614,6 +627,7 @@ def add_chapters_to_video():
     if not chapters:
         messagebox.showerror("エラー", "JSONファイルにチャプター情報が含まれていません。")
         return
+    fill_open_end(chapters, video_path)
     problems = find_invalid_chapters(chapters)
     if problems:
         messagebox.showerror("チャプター情報のエラー",
@@ -757,6 +771,16 @@ def ask_tag_overrides(metadata, media_path):
         if row == 0:
             first_entry = entry
 
+    # 直前の画面（JSONの保存・ファイルの選択など）で押した Enter が、この画面に届いてすぐ「分割する」になってしまうことがあるので、
+    # 画面を出してから少しのあいだの Enter は無視する（「分割する」ボタンのクリックはいつでも効く）
+    shown = {"at": None}
+    def on_return(event):
+        if shown["at"] is None or time.time() - shown["at"] < 0.8:
+            log("⌨️ タグ情報の画面を出した直後の Enter は無視しました")
+            return "break"
+        start()
+        return "break"
+
     def start(_=None):
         edited = dict(metadata)
         for key, var in tag_vars.items():
@@ -772,21 +796,24 @@ def ask_tag_overrides(metadata, media_path):
     buttons.pack(padx=15, pady=15, fill="x")
     tk.Button(buttons, text="分割する", command=start, default="active").pack(side="right")
     tk.Button(buttons, text="キャンセル", command=dialog.destroy).pack(side="right", padx=5)
-    dialog.bind("<Return>", start)
+    dialog.bind("<Return>", on_return)
     dialog.bind("<Escape>", lambda e: dialog.destroy())
     dialog.update_idletasks()
     x = root.winfo_rootx() + (root.winfo_width() - dialog.winfo_width()) // 2
     y = root.winfo_rooty() + (root.winfo_height() - dialog.winfo_height()) // 3
     dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    dialog.lift()
     dialog.grab_set()
     dialog.focus_force()
     first_entry.focus_set()
+    shown["at"] = time.time()
+    log("✏️ タグ情報の画面を出しました")
     root.wait_window(dialog)
     return result["metadata"]
 
 def split_audio_fast(media_path=None, json_path=None):
     # media_pathを渡された場合（ライブ音源の管理画面から呼ばれた場合）はファイル選択を省く
-    # json_pathを渡された場合（JSONを保存した後に「続けて分割」を押した場合）は、そのJSONで分割する
+    # json_pathを渡された場合（JSONを保存した直後）は、そのJSONで分割する
     if media_path is None:
         # 前回音声ファイルを選んだフォルダから開く（初めて・フォルダが無くなったときは Mac のミュージック）
         last_dir = load_settings().get("split_media_dir")
@@ -817,6 +844,37 @@ def split_audio_fast(media_path=None, json_path=None):
 
     # チャプターを動画そのものから読んだときは、動画にはもうチャプターがあるので書き込まない
     chapters_from_video = False
+
+    def choose_json_chapters():
+        # チャプターJSONを選んで読み込む。選ばなかった・読めなかったときは None
+        path = filedialog.askopenfilename(
+            parent=root,
+            title="チャプターJSONファイルを選択",
+            filetypes=[("JSON files", "*.json")],
+            initialdir=os.path.join(os.path.expanduser("~"), "Desktop")
+        )
+        if not path:
+            log("❌ JSONファイルが選択されませんでした")
+            return None
+        log(f"📄 JSONファイル: {path}")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except json.JSONDecodeError as e:
+            messagebox.showerror("エラー", f"JSONファイルの形式が正しくありません:\n{os.path.basename(path)}\n\n{e.lineno}行目 {e.colno}文字目: {e.msg}")
+            log(f"❌ JSON解析エラー: {e}")
+            return None
+        except OSError as e:
+            messagebox.showerror("エラー", f"JSONファイルを開けませんでした:\n{e}")
+            log(f"❌ JSONファイルを開けませんでした: {e}")
+            return None
+        found = data.get("chapters", []) if isinstance(data, dict) else []
+        if not found:
+            messagebox.showerror("エラー", "JSONファイルにチャプター情報が含まれていません。")
+            log("❌ JSONファイルにチャプター情報がありません")
+            return None
+        log(f"✅ JSONから{len(found)}個のチャプターを読み込みました")
+        return found
 
     if json_path:
         log(f"📄 JSONファイル: {json_path}")
@@ -859,33 +917,31 @@ def split_audio_fast(media_path=None, json_path=None):
                 # JSONファイルを選択するか確認
                 if messagebox.askyesno("チャプター情報なし",
                                       "この動画ファイルにはチャプター情報が含まれていません。\n\nJSONファイルを選択して分割しますか？"):
-                    # JSONファイルを選択
-                    json_path = filedialog.askopenfilename(
-                        parent=root,
-                        title="チャプターJSONファイルを選択",
-                        filetypes=[("JSON files", "*.json")],
-                        initialdir=os.path.join(os.path.expanduser("~"), "Desktop")
-                    )
-                    if not json_path:
-                        log("❌ JSONファイルが選択されませんでした")
-                        return
-
-                    log(f"📄 JSONファイル: {json_path}")
-                    with open(json_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    chapters = data.get("chapters", [])
-
+                    chapters = choose_json_chapters()
                     if not chapters:
-                        messagebox.showerror("エラー", "JSONファイルにチャプター情報が含まれていません。")
-                        log("❌ JSONファイルにチャプター情報がありません")
                         return
-                    log(f"✅ JSONから{len(chapters)}個のチャプターを読み込みました")
                 else:
                     log("❌ 処理をキャンセルしました")
                     return
             else:
-                log(f"✅ {len(chapters)}個のチャプターを検出しました")
-                chapters_from_video = True
+                log(f"✅ 動画の中に{len(chapters)}個のチャプターがあります")
+                # 動画の中のチャプターは、以前の分割で書き込んだ古い位置のことがあるので、どちらで分割するか選ばせる
+                use_video = messagebox.askyesnocancel(
+                    "チャプターの選択",
+                    f"この動画には{len(chapters)}個のチャプターが入っています。\n\n"
+                    "「はい」: 動画の中のチャプターで分割する\n"
+                    "「いいえ」: JSONファイルを選んで分割する"
+                )
+                if use_video is None:
+                    log("❌ 処理をキャンセルしました")
+                    return
+                if use_video:
+                    log("🎞️ 動画の中のチャプターで分割します")
+                    chapters_from_video = True
+                else:
+                    chapters = choose_json_chapters()
+                    if not chapters:
+                        return
 
         except json.JSONDecodeError as e:
             messagebox.showerror("エラー", f"JSONの解析に失敗しました:\n{e}")
@@ -923,6 +979,7 @@ def split_audio_fast(media_path=None, json_path=None):
             return
 
     # 分割を始める前に、分割できないチャプターが無いか確認
+    fill_open_end(chapters, media_path)
     problems = find_invalid_chapters(chapters)
     if problems:
         details = "\n".join(problems)
@@ -942,14 +999,15 @@ def split_audio_fast(media_path=None, json_path=None):
             return
         log("✏️ 付けるタグ: " + ", ".join(f"{k}={v}" for k, v in metadata.items()))
 
-    # 「動画にもチャプターを付ける」がオンで、動画（mp4・m4v・mov）をJSONのチャプターで分割するときは、分割のあとで元の動画にも書き込む
+    # 「元ファイルにもチャプターを付ける」がオンで、JSONのチャプターで分割するときは、分割のあとで元のファイルにも書き込む
+    # （動画は mp4・m4v・mov、音声は m4a・mp3）
     add_video_chapters = False
-    if add_video_chapters_var.get() and is_video and not chapters_from_video:
-        if media_path.lower().endswith(CHAPTER_VIDEO_EXTENSIONS):
+    if add_video_chapters_var.get() and not chapters_from_video:
+        if media_path.lower().endswith(CHAPTER_VIDEO_EXTENSIONS + CHAPTER_AUDIO_EXTENSIONS):
             add_video_chapters = True
-            log("🎞️ 分割のあと、元の動画にもチャプターを書き込みます")
+            log("🎞️ 分割のあと、元のファイルにもチャプターを書き込みます")
         else:
-            log("⚠️ この形式の動画にはチャプターを書き込めないので、分割だけします（チャプターを付けられるのは mp4・m4v・mov）")
+            log("⚠️ この形式のファイルにはチャプターを書き込めないので、分割だけします（チャプターを付けられるのは mp4・m4v・mov・m4a・mp3）")
 
     # ここから先の分割処理は時間がかかるため作業用スレッドで実行する
     # （ファイル選択などのダイアログは作業用スレッドから開くと固まることがあるため、ここまではメインスレッドで行う）
@@ -1031,6 +1089,9 @@ def split_audio_fast(media_path=None, json_path=None):
 
             # メタデータをクリアしてから設定
             cmd.extend(["-map_metadata", "-1"])
+            # 元のファイルのチャプターは分割した曲に入れない（入れると、曲の範囲で切られた壊れたチャプターとチャプター用のトラックが残り、
+            # iCloudへのアップロードがエラーになる）
+            cmd.extend(["-map_chapters", "-1"])
 
             # 取得したメタデータを明示的に設定
             for meta_key, meta_value in metadata.items():
@@ -1076,7 +1137,7 @@ def split_audio_fast(media_path=None, json_path=None):
                 log(f"❌ ffmpegがエラーコード{process.returncode}で終了しました")
                 main_messagebox.showerror(
                     "エラー",
-                    f"チャプター{track_number}「{title}」（{format_min_sec(float(start))}〜{format_min_sec(float(end))}）の処理に失敗しました。\n\n"
+                    f"チャプター{track_number}「{title}」（{format_clock(float(start))}〜{format_clock(float(end))}）の処理に失敗しました。\n\n"
                     f"原因: {explain_ffmpeg_error(ffmpeg_output)}\n\n"
                     f"ffmpegのメッセージ（エラーコード{process.returncode}）:\n" + "\n".join(ffmpeg_output[-5:])
                 )
@@ -1106,6 +1167,7 @@ def split_audio_fast(media_path=None, json_path=None):
                     "-c:v", "copy",     # アートワークもコピー
                     "-disposition:v:0", "attached_pic",
                     "-map_metadata", "0",  # 分割済みファイルのメタデータを保持
+                    "-map_chapters", "-1",  # 元のファイルのチャプターは入れない（アートワークを取るために元のファイルも読むため）
                     temp_file
                 ]
 
@@ -1132,13 +1194,13 @@ def split_audio_fast(media_path=None, json_path=None):
         # 合計時間は完了ダイアログを出す前に計算する（OKを押すまでの時間を含めないため）
         log(f"分割完了 (合計 {format_elapsed(time.time() - split_started)})")
 
-        # 「動画にもチャプターを付ける」がオンなら、分割に使ったチャプターを元の動画にも書き込む
+        # 「元ファイルにもチャプターを付ける」がオンなら、分割に使ったチャプターを元のファイルにも書き込む
         if add_video_chapters:
             ok, message = write_chapters_to_video(media_path, chapters)
             if ok:
                 main_messagebox.showinfo("完了", "チャプター分割が完了しました。\n\n" + message)
             else:
-                main_messagebox.showerror("完了（動画へのチャプターは失敗）", "チャプター分割は完了しました。\n\n" + message)
+                main_messagebox.showerror("完了（元ファイルへのチャプターは失敗）", "チャプター分割は完了しました。\n\n" + message)
         else:
             main_messagebox.showinfo("完了", "チャプター分割が完了しました。")
         current_label.config(text="すべて完了")
@@ -2211,20 +2273,16 @@ def save_edit_tags_setting():
     settings["edit_tags_before_split"] = edit_tags_var.get()
     save_settings(settings)
 
-# オンのときは、動画をJSONのチャプターで分割したあと、元の動画にも同じチャプターを書き込む（次に起動したときも覚えておく）
-add_video_chapters_var = tk.BooleanVar(value=bool(load_settings().get("add_video_chapters_on_split", True)))  # 初めはオン
-def save_add_video_chapters_setting():
-    settings = load_settings()
-    settings["add_video_chapters_on_split"] = add_video_chapters_var.get()
-    save_settings(settings)
+# オンのときは、動画をJSONのチャプターで分割したあと、元の動画にも同じチャプターを書き込む
+# 起動するたびに必ずオンで始める（オフにしても、そのとき開いている間だけ）
+add_video_chapters_var = tk.BooleanVar(value=True)
 
 # 分割のオプションのチェックは、ボタンの並びの一番上に横1列で並べる
 options_row = tk.Frame(root)
 options_row.pack(padx=10, pady=(5, 0), fill="x", before=btn_convert)
 tk.Checkbutton(options_row, text="タグ情報を変更する", variable=edit_tags_var,
                command=save_edit_tags_setting).pack(side="left")
-tk.Checkbutton(options_row, text="元動画にもチャプターを付ける", variable=add_video_chapters_var,
-               command=save_add_video_chapters_setting).pack(side="left", padx=(15, 0))
+tk.Checkbutton(options_row, text="元ファイルにもチャプターを付ける", variable=add_video_chapters_var).pack(side="left", padx=(15, 0))
 
 btn_stop = tk.Button(root, text="⛔ 処理を中断", command=stop_processing)
 btn_stop.pack(fill="x", padx=10, pady=5)
